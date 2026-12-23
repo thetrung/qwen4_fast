@@ -3313,6 +3313,7 @@ def make_handler(ctx: ServerContext):
             hit_eos_token = False
             stats: Dict[str, Any] = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
             finish_reason = ""
+            any_content = False
 
             def emit_delta(delta: Dict[str, Any]) -> None:
                 nonlocal client_alive
@@ -3327,7 +3328,7 @@ def make_handler(ctx: ServerContext):
                 })
 
             def emit_content(piece: str, final: bool = False) -> None:
-                nonlocal held_stop_tail, hit_stop_string
+                nonlocal held_stop_tail, hit_stop_string, any_content
                 if hit_stop_string:
                     return
                 if stop_strings:
@@ -3348,132 +3349,156 @@ def make_handler(ctx: ServerContext):
                         if hold:
                             held_stop_tail, piece = piece[-hold:], piece[:-hold]
                 if piece:
+                    any_content = True
                     emit_delta({"content": piece})
 
             ctx.begin_request()
             try:
                 s_temp, s_top_p, s_top_k, s_seed = sampling
-                for ev_type, payload in ctx.stream_reply(
-                    prompt_ids, max_tokens, think_budget,
-                    mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                    **(extra_reply_kw or {}),
-                ):
-                    if ev_type == "done":
-                        stats = payload
-                        break
-                    if not client_alive or self._peer_closed():
-                        # Client is gone: stop decoding instead of burning the rest of max_tokens.
-                        break
-                    if hit_stop_string:
-                        # Drain remaining engine tokens cleanly so pipe stays synced
-                        continue
-                    batch_think: List[int] = []
-                    batch_content: List[int] = []
-
-                    def flush_batches() -> None:
-                        nonlocal just_left_think
-                        if batch_think:
-                            piece = think_dec.push_many(batch_think)
-                            batch_think.clear()
-                            if piece:
-                                emit_delta({"reasoning_content": piece})
-                        if batch_content and not hit_stop_string:
-                            piece = content_dec.push_many(batch_content)
-                            batch_content.clear()
-                            if just_left_think and piece:
-                                piece = piece.lstrip("\n")
-                                if piece:
-                                    just_left_think = False
-                            if piece:
-                                emit_content(piece)
-
-                    for tid in payload:
-                        if not client_alive:
+                attempt = 0
+                while True:
+                    attempt += 1
+                    if attempt > 1:
+                        sys.stderr.write("[gen] stream: empty reply (thinking-only stop); retrying once with a fresh seed\n")
+                        in_think = starts_in_think
+                        in_tool = False
+                        just_left_think = False
+                        think_dec = IncrementalDecoder(ctx.tokenizer)
+                        content_dec = IncrementalDecoder(ctx.tokenizer)
+                        tool_ids = []
+                        tool_calls_out = []
+                        held_stop_tail = ""
+                        hit_stop_string = False
+                        hit_eos_token = False
+                        stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
+                        finish_reason = ""
+                        any_content = False
+                        s_seed = None
+                    for ev_type, payload in ctx.stream_reply(
+                        prompt_ids, max_tokens, think_budget,
+                        mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                        **(extra_reply_kw or {}),
+                    ):
+                        if ev_type == "done":
+                            stats = payload
+                            break
+                        if not client_alive or self._peer_closed():
+                            # Client is gone: stop decoding instead of burning the rest of max_tokens.
                             break
                         if hit_stop_string:
+                            # Drain remaining engine tokens cleanly so pipe stays synced
                             continue
-                        if tid in ctx.stop_ids:
-                            flush_batches()
-                            emit_content(content_dec.flush(), final=True)
-                            hit_eos_token = True
-                            continue
-                        if in_tool:
-                            if tid == ctx.id_tc_end:
-                                tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
+                        batch_think: List[int] = []
+                        batch_content: List[int] = []
+    
+                        def flush_batches() -> None:
+                            nonlocal just_left_think
+                            if batch_think:
+                                piece = think_dec.push_many(batch_think)
+                                batch_think.clear()
+                                if piece:
+                                    emit_delta({"reasoning_content": piece})
+                            if batch_content and not hit_stop_string:
+                                piece = content_dec.push_many(batch_content)
+                                batch_content.clear()
+                                if just_left_think and piece:
+                                    piece = piece.lstrip("\n")
+                                    if piece:
+                                        just_left_think = False
+                                if piece:
+                                    emit_content(piece)
+    
+                        for tid in payload:
+                            if not client_alive:
+                                break
+                            if hit_stop_string:
+                                continue
+                            if tid in ctx.stop_ids:
+                                flush_batches()
+                                emit_content(content_dec.flush(), final=True)
+                                hit_eos_token = True
+                                continue
+                            if in_tool:
+                                if tid == ctx.id_tc_end:
+                                    tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
+                                    tool_ids.clear()
+                                    in_tool = False
+                                    parsed = parse_qwen4_tool_call(tc_text, tools)
+                                    if parsed:
+                                        idx = len(tool_calls_out)
+                                        tool_calls_out.append(parsed)
+                                        emit_delta({
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": parsed["id"],
+                                                "type": "function",
+                                                "function": parsed["function"],
+                                            }]
+                                        })
+                                else:
+                                    tool_ids.append(tid)
+                                continue
+    
+                            if tid == ctx.id_think_start:
+                                flush_batches()
+                                emit_content(content_dec.flush(), final=True)
+                                in_think = True
+                                continue
+                            if tid == ctx.id_think_end and in_think:
+                                flush_batches()
+                                rem = think_dec.flush()
+                                if rem:
+                                    emit_delta({"reasoning_content": rem})
+                                think_dec.reset()
+                                in_think = False
+                                just_left_think = True
+                                continue
+                            if tid == ctx.id_tc_start:
+                                flush_batches()
+                                emit_content(content_dec.flush(), final=True)
+                                in_tool = True
                                 tool_ids.clear()
-                                in_tool = False
-                                parsed = parse_qwen4_tool_call(tc_text, tools)
-                                if parsed:
-                                    idx = len(tool_calls_out)
-                                    tool_calls_out.append(parsed)
-                                    emit_delta({
-                                        "tool_calls": [{
-                                            "index": idx,
-                                            "id": parsed["id"],
-                                            "type": "function",
-                                            "function": parsed["function"],
-                                        }]
-                                    })
+                                continue
+    
+                            if in_think:
+                                batch_think.append(tid)
                             else:
-                                tool_ids.append(tid)
-                            continue
-
-                        if tid == ctx.id_think_start:
-                            flush_batches()
-                            emit_content(content_dec.flush(), final=True)
-                            in_think = True
-                            continue
-                        if tid == ctx.id_think_end and in_think:
-                            flush_batches()
-                            rem = think_dec.flush()
-                            if rem:
-                                emit_delta({"reasoning_content": rem})
-                            think_dec.reset()
-                            in_think = False
-                            just_left_think = True
-                            continue
-                        if tid == ctx.id_tc_start:
-                            flush_batches()
-                            emit_content(content_dec.flush(), final=True)
-                            in_tool = True
-                            tool_ids.clear()
-                            continue
-
-                        if in_think:
-                            batch_think.append(tid)
-                        else:
-                            batch_content.append(tid)
-                    flush_batches()
-
-                # Flush decoders & unclosed tool call if any
-                if in_think:
-                    rem = think_dec.flush()
-                    if rem:
-                        emit_delta({"reasoning_content": rem})
-                elif in_tool and tool_ids:
-                    tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
-                    parsed = parse_qwen4_tool_call(tc_text, tools)
-                    if parsed:
-                        idx = len(tool_calls_out)
-                        tool_calls_out.append(parsed)
-                        emit_delta({
-                            "tool_calls": [{
-                                "index": idx,
-                                "id": parsed["id"],
-                                "type": "function",
-                                "function": parsed["function"],
-                            }]
-                        })
-                else:
-                    emit_content(content_dec.flush(), final=True)
-
-                comp_tokens = stats.get("completion_tokens", 0)
-                if tool_calls_out:
-                    finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
-                    finish_reason = "stop"
-                else:
-                    finish_reason = "length"
+                                batch_content.append(tid)
+                        flush_batches()
+    
+                    # Flush decoders & unclosed tool call if any
+                    if in_think:
+                        rem = think_dec.flush()
+                        if rem:
+                            emit_delta({"reasoning_content": rem})
+                    elif in_tool and tool_ids:
+                        tc_text = ctx.tokenizer.decode(tool_ids, skip_special_tokens=False)
+                        parsed = parse_qwen4_tool_call(tc_text, tools)
+                        if parsed:
+                            idx = len(tool_calls_out)
+                            tool_calls_out.append(parsed)
+                            emit_delta({
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": parsed["id"],
+                                    "type": "function",
+                                    "function": parsed["function"],
+                                }]
+                            })
+                    else:
+                        emit_content(content_dec.flush(), final=True)
+    
+                    comp_tokens = stats.get("completion_tokens", 0)
+                    if tool_calls_out:
+                        finish_reason = "tool_calls"
+                    elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                        finish_reason = "stop"
+                    else:
+                        finish_reason = "length"
+                    if (not any_content and not tool_calls_out and finish_reason == "stop"
+                            and not hit_stop_string and client_alive and attempt < 2):
+                        continue
+                    break
 
                 if client_alive:
                     final_chunk: Dict[str, Any] = {
@@ -3543,80 +3568,97 @@ def make_handler(ctx: ServerContext):
             ended = False
             ctx.begin_request()
             try:
-                try:
-                    s_temp, s_top_p, s_top_k, s_seed = sampling
-                    for ev_type, payload in ctx.stream_reply(
-                        prompt_ids, max_tokens, think_budget,
-                        mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
-                        **(extra_reply_kw or {}),
-                    ):
-                        if ev_type == "done":
-                            stats = payload
-                            break
-                        if self._peer_closed():
-                            # Client is gone: stop decoding instead of burning the rest of max_tokens.
-                            break
-                        for tid in payload:
-                            if tid in ctx.stop_ids:
-                                hit_eos_token = True
-                                continue
-                            if in_tool:
-                                if tid == ctx.id_tc_end:
-                                    tool_blocks.append(list(cur_tool))
+                s_temp, s_top_p, s_top_k, s_seed = sampling
+                attempt = 0
+                while True:
+                    attempt += 1
+                    if attempt > 1:
+                        sys.stderr.write("[gen] sync: empty reply (no content, no tool call); retrying once with a fresh seed\n")
+                        in_think = starts_in_think
+                        in_tool = False
+                        think_ids = []
+                        content_ids = []
+                        tool_blocks = []
+                        cur_tool = []
+                        hit_eos_token = False
+                        stats = {"completion_tokens": 0, "prefill_tps": 0.0, "decode_tps": 0.0, "avg_accept": 1.0}
+                        s_seed = None
+                    try:
+                        for ev_type, payload in ctx.stream_reply(
+                            prompt_ids, max_tokens, think_budget,
+                            mode=req_mode, temperature=s_temp, top_p=s_top_p, top_k=s_top_k, seed=s_seed,
+                            **(extra_reply_kw or {}),
+                        ):
+                            if ev_type == "done":
+                                stats = payload
+                                break
+                            if self._peer_closed():
+                                # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                                break
+                            for tid in payload:
+                                if tid in ctx.stop_ids:
+                                    hit_eos_token = True
+                                    continue
+                                if in_tool:
+                                    if tid == ctx.id_tc_end:
+                                        tool_blocks.append(list(cur_tool))
+                                        cur_tool.clear()
+                                        in_tool = False
+                                    else:
+                                        cur_tool.append(tid)
+                                    continue
+                                if tid == ctx.id_think_start:
+                                    in_think = True
+                                    continue
+                                if tid == ctx.id_think_end and in_think:
+                                    in_think = False
+                                    continue
+                                if tid == ctx.id_tc_start:
+                                    in_tool = True
                                     cur_tool.clear()
-                                    in_tool = False
+                                    continue
+                                if in_think:
+                                    think_ids.append(tid)
                                 else:
-                                    cur_tool.append(tid)
-                                continue
-                            if tid == ctx.id_think_start:
-                                in_think = True
-                                continue
-                            if tid == ctx.id_think_end and in_think:
-                                in_think = False
-                                continue
-                            if tid == ctx.id_tc_start:
-                                in_tool = True
-                                cur_tool.clear()
-                                continue
-                            if in_think:
-                                think_ids.append(tid)
-                            else:
-                                content_ids.append(tid)
-                except ValueError as e:
-                    self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
-                    return
-                except Exception as e:
-                    self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
-                    return
-
-                if cur_tool:
-                    tool_blocks.append(cur_tool)
-
-                reasoning_text = ctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
-                content_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
-                if reasoning_text:
-                    content_text = content_text.lstrip("\n")
-
-                hit_stop_string = False
-                for ss in stop_strings:
-                    idx = content_text.find(ss)
-                    if idx != -1:
-                        content_text = content_text[:idx]
-                        hit_stop_string = True
-
-                tool_calls = []
-                for blk in tool_blocks:
-                    parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(blk, skip_special_tokens=False), tools)
-                    if parsed:
-                        tool_calls.append(parsed)
-
-                comp_tokens = stats.get("completion_tokens", 0)
-                if tool_calls:
-                    finish_reason = "tool_calls"
-                elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
-                    finish_reason = "stop"
-                else:
-                    finish_reason = "length"
+                                    content_ids.append(tid)
+                    except ValueError as e:
+                        self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+                        return
+                    except Exception as e:
+                        self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+                        return
+    
+                    if cur_tool:
+                        tool_blocks.append(cur_tool)
+    
+                    reasoning_text = ctx.tokenizer.decode(think_ids, skip_special_tokens=False).strip() if think_ids else ""
+                    content_text = ctx.tokenizer.decode(content_ids, skip_special_tokens=False) if content_ids else ""
+                    if reasoning_text:
+                        content_text = content_text.lstrip("\n")
+    
+                    hit_stop_string = False
+                    for ss in stop_strings:
+                        idx = content_text.find(ss)
+                        if idx != -1:
+                            content_text = content_text[:idx]
+                            hit_stop_string = True
+    
+                    tool_calls = []
+                    for blk in tool_blocks:
+                        parsed = parse_qwen4_tool_call(ctx.tokenizer.decode(blk, skip_special_tokens=False), tools)
+                        if parsed:
+                            tool_calls.append(parsed)
+    
+                    comp_tokens = stats.get("completion_tokens", 0)
+                    if tool_calls:
+                        finish_reason = "tool_calls"
+                    elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
+                        finish_reason = "stop"
+                    else:
+                        finish_reason = "length"
+                    if not content_text and not tool_calls and finish_reason == "stop" and not hit_stop_string and attempt < 2:
+                        continue
+                    break
 
                 ctx.end_request(prompt_tok_count, stats, finish_reason)
                 ended = True
