@@ -34,6 +34,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -2371,6 +2372,32 @@ def make_handler(ctx: ServerContext):
                             "pid": os.getpid(),
                         })
                 self._send_json(200, payload)
+                return
+            if path == "/api/routing":
+                # Live expert-routing histogram (Q4EP) flushed by the engine
+                # when QWEN4_ROUTE_DUMP=<path> is set. Read-only, no auth:
+                # aggregate counts only, loopback bind assumed.
+                dump_path = os.environ.get("QWEN4_ROUTE_DUMP", "").strip()
+                if not dump_path or not os.path.isfile(dump_path):
+                    self._send_json(200, {"available": False,
+                                          "reason": "QWEN4_ROUTE_DUMP unset or file missing"})
+                    return
+                try:
+                    with open(dump_path, "rb") as fh:
+                        blob = fh.read()
+                    if len(blob) < 4 + 40 * 256 * 4 or blob[:4] != (0x50453451).to_bytes(4, "little"):
+                        self._send_json(200, {"available": False, "reason": "bad Q4EP payload"})
+                        return
+                    counts = struct.unpack("<" + "I" * (40 * 256), blob[4:4 + 40 * 256 * 4])
+                    self._send_json(200, {
+                        "available": True,
+                        "n_layer": 40,
+                        "n_expert": 256,
+                        "total": int(sum(counts)),
+                        "counts": [list(counts[l * 256:(l + 1) * 256]) for l in range(40)],
+                    })
+                except OSError as exc:
+                    self._send_json(200, {"available": False, "reason": f"read failed: {exc}"})
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():

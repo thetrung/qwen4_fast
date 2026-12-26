@@ -3004,6 +3004,28 @@ struct Qwen4IQEngine {
         uint64_t tot = 0; for (auto c : h) tot += c;
         printf("Dumped measured expert profile (%s, total routing hits=%llu)\n", path.c_str(), (unsigned long long)tot);
     }
+    // Live expert-routing dump (opt-in, QWEN4_ROUTE_DUMP): flush the [40,256]
+    // histogram to <path> every 250 ms via atomic rename. Call AFTER
+    // enable_expert_profiler(). Benign race with the accumulate kernel
+    // (counts may be a split-second stale); process exit kills the thread.
+    void start_route_dumper(const std::string& path) {
+        std::thread([this, path]() {
+            std::vector<uint32_t> h(NUM_LAYERS * NUM_EXPERTS);
+            std::string tmp = path + ".tmp";
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                if (!d_exp_hist) return;
+                cudaMemcpy(h.data(), d_exp_hist, h.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                FILE* f = fopen(tmp.c_str(), "wb");
+                if (!f) continue;
+                uint32_t magic = 0x50453451u; // "Q4EP"
+                fwrite(&magic, 4, 1, f);
+                fwrite(h.data(), 4, h.size(), f);
+                fclose(f);
+                rename(tmp.c_str(), path.c_str());
+            }
+        }).detach();
+    }
     void profile_step_latency() {
         PoolGuard _pg(cpu_pool, hybrid_offload);
         const std::vector<int64_t> ids(max_verify_T, 1);
@@ -4272,6 +4294,15 @@ int main(int argc, char** argv) {
         printf("CAPS delta_prompt sample_penalties\n");
         fflush(stdout);
 #endif
+        // Live expert-routing dump (opt-in): QWEN4_ROUTE_DUMP=<path> enables the
+        // expert profiler and flushes the histogram every 250 ms. Profiler ON
+        // disables two fused decode paths -> slower decode while enabled.
+        const char* route_dump_env = getenv("QWEN4_ROUTE_DUMP");
+        if (route_dump_env && route_dump_env[0]) {
+            eng.enable_expert_profiler();
+            eng.start_route_dumper(route_dump_env);
+            fprintf(stderr, "[route-dump] enabled -> %s (250 ms flush)\n", route_dump_env);
+        }
         printf("READY\n");
         fflush(stdout);
         std::ios::sync_with_stdio(false);
