@@ -993,6 +993,11 @@ class EngineWorker:
                 )
                 continue
             if s:
+                m = re.search(r"Experts resident: (\d+)/(\d+)", s)
+                if m:
+                    with _ENGINE_STATS_LOCK:
+                        _ENGINE_STATS["expert_resident"] = int(m.group(1))
+                        _ENGINE_STATS["expert_total"] = int(m.group(2))
                 print(f"[engine] {s}", flush=True)
 
     def _tee_stderr(self) -> None:
