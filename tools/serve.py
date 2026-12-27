@@ -710,6 +710,12 @@ def _route_finish_async(token) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
+# Engine-reported runtime facts captured from the engine's stderr stream
+# (e.g. "Experts resident: 10240/10240 (100.0% VRAM ...)"), served via /metrics.
+_ENGINE_STATS: Dict[str, Any] = {}
+_ENGINE_STATS_LOCK = threading.Lock()
+
+
 class IncrementalDecoder:
     """Safe O(1) streaming BPE decoder that avoids splitting multi-byte UTF-8 characters."""
 
@@ -951,12 +957,14 @@ class EngineWorker:
             self.cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
             env=env,
         )
         assert self.proc.stdout is not None
+        if self.proc.stderr is not None:
+            threading.Thread(target=self._tee_stderr, daemon=True).start()
         self.cancel_supported = False
         self.delta_prompt_supported = False
         self.sample_penalties_supported = False
@@ -986,6 +994,20 @@ class EngineWorker:
                 continue
             if s:
                 print(f"[engine] {s}", flush=True)
+
+    def _tee_stderr(self) -> None:
+        """Forward engine stderr to our own stderr, capturing runtime facts for /metrics."""
+        try:
+            for line in self.proc.stderr:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+                m = re.search(r"Experts resident: (\d+)/(\d+)", line)
+                if m:
+                    with _ENGINE_STATS_LOCK:
+                        _ENGINE_STATS["expert_resident"] = int(m.group(1))
+                        _ENGINE_STATS["expert_total"] = int(m.group(2))
+        except (OSError, ValueError):
+            pass
 
     def request_cancel(self) -> bool:
         """Ask the native engine to stop the in-flight generation at its next decode step.
@@ -2455,6 +2477,43 @@ def make_handler(ctx: ServerContext):
                             "pid": os.getpid(),
                         })
                 self._send_json(200, payload)
+                return
+            if path == "/metrics":
+                # Prometheus text scrape (subliminal runtime-metrics card).
+                # Aggregate numbers only; loopback bind assumed, no auth.
+                tele = ctx.get_telemetry()
+                with _ENGINE_STATS_LOCK:
+                    resident = _ENGINE_STATS.get("expert_resident")
+                    total_exp = _ENGINE_STATS.get("expert_total")
+                lines = [
+                    "# HELP qwen4_decode_tokens_per_second Decode throughput of the last completed request",
+                    "# TYPE qwen4_decode_tokens_per_second gauge",
+                    f"qwen4_decode_tokens_per_second {tele.get('last_decode_tps', 0.0)}",
+                    "# HELP qwen4_prefill_tokens_per_second Prefill throughput of the last completed request",
+                    "# TYPE qwen4_prefill_tokens_per_second gauge",
+                    f"qwen4_prefill_tokens_per_second {tele.get('last_prefill_tps', 0.0)}",
+                    "# HELP qwen4_requests_total Total chat requests served",
+                    "# TYPE qwen4_requests_total counter",
+                    f"qwen4_requests_total {tele.get('requests_total', 0)}",
+                    "# HELP qwen4_active_requests Requests currently in flight",
+                    "# TYPE qwen4_active_requests gauge",
+                    f"qwen4_active_requests {tele.get('active_requests', 0)}",
+                ]
+                if resident is not None and total_exp:
+                    lines += [
+                        "# HELP qwen4_expert_slots_gpu Experts resident in VRAM",
+                        "# TYPE qwen4_expert_slots_gpu gauge",
+                        f"qwen4_expert_slots_gpu {resident}",
+                        "# HELP qwen4_experts_spilled Experts resident outside VRAM (UVA/RAM)",
+                        "# TYPE qwen4_experts_spilled gauge",
+                        f"qwen4_experts_spilled {total_exp - resident}",
+                    ]
+                body = ("\n".join(lines) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path == "/api/routing":
                 # Live expert-routing histogram (Q4EP) flushed by the engine
