@@ -643,6 +643,15 @@ def _route_dump_path() -> str:
     return os.environ.get("QWEN4_ROUTE_DUMP", "").strip()
 
 
+def _route_flush_ms() -> int:
+    """Engine flush interval (QWEN4_ROUTE_FLUSH_MS, default 50, clamped 10..5000)."""
+    try:
+        v = int(os.environ.get("QWEN4_ROUTE_FLUSH_MS", "50"))
+    except ValueError:
+        return 50
+    return max(10, min(5000, v))
+
+
 def _route_snapshot():
     path = _route_dump_path()
     if not path:
@@ -2467,6 +2476,7 @@ def make_handler(ctx: ServerContext):
                         "available": True,
                         "n_layer": 40,
                         "n_expert": 256,
+                        "flush_ms": _route_flush_ms(),
                         "total": int(sum(counts)),
                         "counts": [list(counts[l * 256:(l + 1) * 256]) for l in range(40)],
                     })

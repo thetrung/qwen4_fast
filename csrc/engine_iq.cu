@@ -3005,15 +3005,22 @@ struct Qwen4IQEngine {
         printf("Dumped measured expert profile (%s, total routing hits=%llu)\n", path.c_str(), (unsigned long long)tot);
     }
     // Live expert-routing dump (opt-in, QWEN4_ROUTE_DUMP): flush the [40,256]
-    // histogram to <path> every 250 ms via atomic rename. Call AFTER
+    // histogram to <path> every QWEN4_ROUTE_FLUSH_MS (default 50, clamped
+    // 10..5000) via atomic rename. Call AFTER
     // enable_expert_profiler(). Benign race with the accumulate kernel
     // (counts may be a split-second stale); process exit kills the thread.
     void start_route_dumper(const std::string& path) {
-        std::thread([this, path]() {
+        int flush_ms = 50;
+        if (const char* e = getenv("QWEN4_ROUTE_FLUSH_MS")) {
+            int v = atoi(e);
+            if (v >= 10 && v <= 5000) flush_ms = v;
+        }
+        fprintf(stderr, "[route-dump] flush interval: %d ms\n", flush_ms);
+        std::thread([this, path, flush_ms]() {
             std::vector<uint32_t> h(NUM_LAYERS * NUM_EXPERTS);
             std::string tmp = path + ".tmp";
             while (true) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                std::this_thread::sleep_for(std::chrono::milliseconds(flush_ms));
                 if (!d_exp_hist) return;
                 cudaMemcpy(h.data(), d_exp_hist, h.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
                 FILE* f = fopen(tmp.c_str(), "wb");
@@ -4301,7 +4308,7 @@ int main(int argc, char** argv) {
         if (route_dump_env && route_dump_env[0]) {
             eng.enable_expert_profiler();
             eng.start_route_dumper(route_dump_env);
-            fprintf(stderr, "[route-dump] enabled -> %s (250 ms flush)\n", route_dump_env);
+            fprintf(stderr, "[route-dump] enabled -> %s\n", route_dump_env);
         }
         printf("READY\n");
         fflush(stdout);
