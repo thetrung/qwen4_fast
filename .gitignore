@@ -22,3 +22,8 @@ models_hf/
 web/node_modules/
 web/dist/
 web/.vercel/
+
+# local binary backups / staging (restart rollbacks)
+qwen4_fast_iq.bak-*
+qwen4_fast_iq.prev-*
+qwen4_fast_iq.new*

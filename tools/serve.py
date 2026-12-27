@@ -643,13 +643,13 @@ def _route_dump_path() -> str:
     return os.environ.get("QWEN4_ROUTE_DUMP", "").strip()
 
 
-def _route_flush_ms() -> int:
+def _route_flush_ms() -> float:
     """Engine flush interval (QWEN4_ROUTE_FLUSH_MS, default 50, clamped 10..5000)."""
     try:
-        v = int(os.environ.get("QWEN4_ROUTE_FLUSH_MS", "50"))
+        v = float(os.environ.get("QWEN4_ROUTE_FLUSH_MS", "50"))
     except ValueError:
-        return 50
-    return max(10, min(5000, v))
+        return 50.0
+    return max(10.0, min(5000.0, v))
 
 
 def _route_snapshot():

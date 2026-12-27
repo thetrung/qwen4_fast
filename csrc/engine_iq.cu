@@ -3010,17 +3010,17 @@ struct Qwen4IQEngine {
     // enable_expert_profiler(). Benign race with the accumulate kernel
     // (counts may be a split-second stale); process exit kills the thread.
     void start_route_dumper(const std::string& path) {
-        int flush_ms = 50;
+        double flush_ms = 50;
         if (const char* e = getenv("QWEN4_ROUTE_FLUSH_MS")) {
-            int v = atoi(e);
+            double v = atof(e);
             if (v >= 10 && v <= 5000) flush_ms = v;
         }
-        fprintf(stderr, "[route-dump] flush interval: %d ms\n", flush_ms);
+        fprintf(stderr, "[route-dump] flush interval: %.2f ms\n", flush_ms);
         std::thread([this, path, flush_ms]() {
             std::vector<uint32_t> h(NUM_LAYERS * NUM_EXPERTS);
             std::string tmp = path + ".tmp";
             while (true) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(flush_ms));
+                std::this_thread::sleep_for(std::chrono::microseconds((long long)(flush_ms * 1000.0)));
                 if (!d_exp_hist) return;
                 cudaMemcpy(h.data(), d_exp_hist, h.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
                 FILE* f = fopen(tmp.c_str(), "wb");
