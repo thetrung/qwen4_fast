@@ -629,6 +629,78 @@ def parse_qwen4_tool_call(body: str, tools: Optional[List[Dict[str, Any]]] = Non
     return None
 
 
+# ---- Live per-request expert-routing delta (QWEN4_ROUTE_DUMP) ----
+# The engine flushes the cumulative [40,256] expert histogram to QWEN4_ROUTE_DUMP
+# every 250ms. Snapshot it at generation start, wait for the flush that lands
+# after generation end, and the difference is "what this request fired".
+# Under concurrency the last finished generation wins (approximate windows).
+_ROUTE_N_LAYER = 40
+_ROUTE_N_EXPERT = 256
+_route_last: Dict[str, Any] = {"available": False, "reason": "no request tracked yet"}
+
+
+def _route_dump_path() -> str:
+    return os.environ.get("QWEN4_ROUTE_DUMP", "").strip()
+
+
+def _route_snapshot():
+    path = _route_dump_path()
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            blob = fh.read()
+        need = 4 + _ROUTE_N_LAYER * _ROUTE_N_EXPERT * 4
+        if len(blob) < need or blob[:4] != (0x50453451).to_bytes(4, "little"):
+            return None
+        return list(struct.unpack("<" + "I" * (_ROUTE_N_LAYER * _ROUTE_N_EXPERT), blob[4:need]))
+    except OSError:
+        return None
+
+
+def _route_begin():
+    """Snapshot the histogram before a generation; returns a token for _route_finish_async."""
+    if not _route_dump_path():
+        return None
+    return (_route_snapshot(), time.time())
+
+
+def _route_finish_async(token) -> None:
+    """Background: wait for the next engine flush, then store this request's routing delta."""
+    if token is None:
+        return
+    s0, t0 = token
+
+    def _worker() -> None:
+        path = _route_dump_path()
+        t_end = time.time()
+        deadline = t_end + 2.0
+        while time.time() < deadline:
+            try:
+                if os.stat(path).st_mtime >= t_end:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        s1 = _route_snapshot()
+        if s0 is None or s1 is None:
+            return
+        delta = [b - a if b >= a else 0 for a, b in zip(s0, s1)]
+        _route_last.clear()
+        _route_last.update({
+            "available": True,
+            "n_layer": _ROUTE_N_LAYER,
+            "n_expert": _ROUTE_N_EXPERT,
+            "total": int(sum(delta)),
+            "ts": t_end,
+            "ms": int(round((t_end - t0) * 1000)),
+            "counts": [delta[l * _ROUTE_N_EXPERT:(l + 1) * _ROUTE_N_EXPERT]
+                       for l in range(_ROUTE_N_LAYER)],
+        })
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 class IncrementalDecoder:
     """Safe O(1) streaming BPE decoder that avoids splitting multi-byte UTF-8 characters."""
 
@@ -1008,6 +1080,7 @@ class EngineWorker:
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            route_token = _route_begin()
 
             cur_arr: Optional[array.array] = None
             used_delta = False
@@ -1096,6 +1169,7 @@ class EngineWorker:
                             "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
                             "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
                         }
+                        _route_finish_async(route_token)
                         yield ("done", stats)
                         return
                     elif s.startswith("ERR "):
@@ -2398,6 +2472,11 @@ def make_handler(ctx: ServerContext):
                     })
                 except OSError as exc:
                     self._send_json(200, {"available": False, "reason": f"read failed: {exc}"})
+                return
+            if path == "/api/routing/last":
+                # Per-request routing delta: what the most recently completed
+                # generation fired (snapshot at request start vs. post-flush end).
+                self._send_json(200, dict(_route_last))
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json"):
                 if not self._check_auth():
