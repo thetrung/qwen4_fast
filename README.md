@@ -62,6 +62,13 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
   <img src="assets/qwen4_fast_gpu_bars.gif" alt="Qwen4-35B-A3B Home GPU &amp; Apple Silicon Decode Speed vs Stock llama.cpp" width="100%" />
 </p>
 
+<p align="center">
+  <img src="assets/qwen4_expertmap.webp" alt="qwen4_fast v11 live expert-routing map — 58,981 tokens across 148 prompts, top-8 of 256, zero spill" width="100%" />
+</p>
+<p align="center">
+  <sub><a href="assets/qwen4_expertmap.mp4">Full-quality 60 fps MP4</a> · WebP preview: 800×278, 15 fps, 3.74 MB</sub>
+</p>
+
 <details>
 <summary><b>Sustained 1.0× real-time engineering races (RTX 3090 · identical <code>UD-IQ4_XS</code> · 24 s to 102 s)</b></summary>
 

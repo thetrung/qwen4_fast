@@ -27,3 +27,4 @@ web/.vercel/
 qwen4_fast_iq.bak-*
 qwen4_fast_iq.prev-*
 qwen4_fast_iq.new*
+*.sigtrap

@@ -2549,16 +2549,43 @@ def make_handler(ctx: ServerContext):
                         self._send_json(200, {"available": False, "reason": "bad Q4EP payload"})
                         return
                     counts = struct.unpack("<" + "I" * (40 * 256), blob[4:4 + 40 * 256 * 4])
-                    self._send_json(200, {
+                    resp = {
                         "available": True,
                         "n_layer": 40,
                         "n_expert": 256,
                         "flush_ms": _route_flush_ms(),
                         "total": int(sum(counts)),
                         "counts": [list(counts[l * 256:(l + 1) * 256]) for l in range(40)],
-                    })
+                    }
+                    need_w = 4 + 40 * 256 * 4 + 40 * 256 * 8
+                    if len(blob) >= need_w:
+                        w = struct.unpack("<" + "d" * (40 * 256), blob[4 + 40 * 256 * 4:need_w])
+                        resp["wsums"] = [list(w[l * 256:(l + 1) * 256]) for l in range(40)]
+                    self._send_json(200, resp)
                 except OSError as exc:
                     self._send_json(200, {"available": False, "reason": f"read failed: {exc}"})
+                return
+            if path == "/api/routing/bin":
+                # Raw Q4EP dump (magic + uint32 counts[40][256] + optional float64
+                # gate-weight-mass tail) for high-frequency pollers. Same trust
+                # model as /api/routing: aggregate routing stats only, loopback.
+                dump_path = os.environ.get("QWEN4_ROUTE_DUMP", "").strip()
+                if not dump_path or not os.path.isfile(dump_path):
+                    self._send_json(404, {"available": False, "reason": "no route dump"})
+                    return
+                try:
+                    with open(dump_path, "rb") as fh:
+                        blob = fh.read()
+                except OSError as exc:
+                    self._send_json(500, {"available": False, "reason": f"read failed: {exc}"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(blob)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_cors()
+                self.end_headers()
+                self.wfile.write(blob)
                 return
             if path == "/api/routing/last":
                 # Per-request routing delta: what the most recently completed

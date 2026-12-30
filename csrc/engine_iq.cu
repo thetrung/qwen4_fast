@@ -146,6 +146,77 @@ static inline bool q4_cancel_pending() {
 }
 #endif
 
+// ---------------------------------------------------------------------------------------
+// SIGTRAP diagnostic build (2026-12-27): the engine kept dying silently under
+// VerBose (no core, no kernel trace, no stderr — six crashes). This logs the
+// fatal signal + backtrace to /tmp/opencode/engine_sigtrap.log AND stderr, then
+// restores the default handler and re-raises, so death semantics are unchanged.
+// Constructor-installed: armed before main(), covers the whole process lifetime.
+// SIGUSR1 is deliberately NOT trapped (engine's cancel channel).
+// ---------------------------------------------------------------------------------------
+#include <signal.h>
+#include <fcntl.h>
+#include <string.h>
+#include <time.h>
+#include <sys/syscall.h>
+#include <execinfo.h>
+
+static const char* q4_sig_name(int s) {
+    switch (s) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS:  return "SIGBUS";
+        case SIGFPE:  return "SIGFPE";
+        case SIGILL:  return "SIGILL";
+        case SIGABRT: return "SIGABRT";
+        case SIGPIPE: return "SIGPIPE";
+        case SIGTERM: return "SIGTERM";
+        case SIGHUP:  return "SIGHUP";
+        case SIGXCPU: return "SIGXCPU";
+        default:      return "SIG?";
+    }
+}
+
+static void q4_sigtrap(int sig, siginfo_t* si, void* ucontext) {
+    (void)ucontext;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+                     "\n[q4-sigtrap] pid=%d signal=%d (%s) si_code=%d si_addr=%p tid=%ld t=%ld\n",
+                     (int)getpid(), sig, q4_sig_name(sig),
+                     si ? si->si_code : 0, si ? (void*)si->si_addr : (void*)0,
+                     (long)syscall(SYS_gettid), (long)time(nullptr));
+    int fd = open("/tmp/opencode/engine_sigtrap.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, buf, (size_t)n); (void)w;
+        void* frames[24];
+        int nf = backtrace(frames, 24);
+        backtrace_symbols_fd(frames, nf, fd);
+        close(fd);
+    }
+    ssize_t w = write(STDERR_FILENO, buf, (size_t)n); (void)w;  // best effort (may BE the broken pipe)
+    struct sigaction d;
+    memset(&d, 0, sizeof(d));
+    d.sa_handler = SIG_DFL;
+    sigaction(sig, &d, nullptr);
+    raise(sig);
+}
+
+__attribute__((constructor)) static void q4_install_sigtrap() {
+    static char altstack[65536];  // fixed size: SIGSTKSZ can be a runtime call on modern glibc
+    stack_t ss;
+    ss.ss_sp = altstack;
+    ss.ss_size = sizeof(altstack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = q4_sigtrap;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    const int sigs[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGPIPE, SIGTERM, SIGHUP, SIGXCPU};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, nullptr);
+    }
+}
+
 using namespace q4iq;
 
 #define CUDA_CHECK(call) do { \
@@ -633,6 +704,7 @@ struct Qwen4IQEngine {
     float *d_hc_part4 = nullptr;
     float *d_sk2_part = nullptr; // Wave 8: [2, max_verify_T, 2048] Split-K=2 FP32 partials for gdn_out + attn_o
     uint32_t* d_exp_hist = nullptr; // optional [40, 256] frequency profile recorder
+    double* d_exp_wsum = nullptr;   // optional [40, 256] gate-weight-mass recorder (paired with d_exp_hist)
     block_q8_1* d_moe_inter_q8 = nullptr;
     __nv_bfloat16 *d_sh_g = nullptr, *d_sh_u = nullptr, *d_sh_act = nullptr, *d_sh_out = nullptr;
     float* d_sh_gate_f32 = nullptr;
@@ -2987,6 +3059,8 @@ struct Qwen4IQEngine {
         if (!d_exp_hist) {
             CUDA_CHECK(cudaMalloc(&d_exp_hist, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemset(d_exp_hist, 0, NUM_LAYERS * NUM_EXPERTS * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&d_exp_wsum, NUM_LAYERS * NUM_EXPERTS * sizeof(double)));
+            CUDA_CHECK(cudaMemset(d_exp_wsum, 0, NUM_LAYERS * NUM_EXPERTS * sizeof(double)));
             // Re-capture T=1 graphs with profiler enabled!
             capture_graphs();
         }
@@ -3018,16 +3092,19 @@ struct Qwen4IQEngine {
         fprintf(stderr, "[route-dump] flush interval: %.2f ms\n", flush_ms);
         std::thread([this, path, flush_ms]() {
             std::vector<uint32_t> h(NUM_LAYERS * NUM_EXPERTS);
+            std::vector<double> w(NUM_LAYERS * NUM_EXPERTS);
             std::string tmp = path + ".tmp";
             while (true) {
                 std::this_thread::sleep_for(std::chrono::microseconds((long long)(flush_ms * 1000.0)));
                 if (!d_exp_hist) return;
                 cudaMemcpy(h.data(), d_exp_hist, h.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                if (d_exp_wsum) cudaMemcpy(w.data(), d_exp_wsum, w.size() * sizeof(double), cudaMemcpyDeviceToHost);
                 FILE* f = fopen(tmp.c_str(), "wb");
                 if (!f) continue;
                 uint32_t magic = 0x50453451u; // "Q4EP"
                 fwrite(&magic, 4, 1, f);
                 fwrite(h.data(), 4, h.size(), f);
+                if (d_exp_wsum) fwrite(w.data(), 8, w.size(), f); // optional gate-weight-mass tail (uint64-pattern doubles, LE)
                 fclose(f);
                 rename(tmp.c_str(), path.c_str());
             }
@@ -3955,15 +4032,20 @@ struct Qwen4IQEngine {
 };
 
 __global__ void __launch_bounds__(256) k_acc_exp_hist(
-    const int* __restrict__ topk_ids, int n, uint32_t* __restrict__ layer_hist
+    const int* __restrict__ topk_ids, const float* __restrict__ topk_w, int n,
+    uint32_t* __restrict__ layer_hist, double* __restrict__ layer_wsum
 ) {
     int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) atomicAdd(&layer_hist[topk_ids[i]], 1u);
+    if (i < n) {
+        int e = topk_ids[i];
+        atomicAdd(&layer_hist[e], 1u);
+        if (layer_wsum) atomicAdd(&layer_wsum[e], (double)topk_w[i]);
+    }
 }
 
 void Qwen4IQEngine::launch_acc_exp_hist(int layer, int B) {
     int n = B * TOP_K;
-    k_acc_exp_hist<<<(n + 255) / 256, 256, 0, stream>>>(d_topk_ids, n, d_exp_hist + (size_t)layer * NUM_EXPERTS);
+    k_acc_exp_hist<<<(n + 255) / 256, 256, 0, stream>>>(d_topk_ids, d_topk_w, n, d_exp_hist + (size_t)layer * NUM_EXPERTS, d_exp_wsum + (size_t)layer * NUM_EXPERTS);
 }
 
 // Tiny exact stride-256 SiLU(x/4) helper for final output_hc collapse!
